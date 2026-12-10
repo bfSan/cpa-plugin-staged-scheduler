@@ -105,6 +105,71 @@ that `exclude` would have served from elsewhere. Check the account statuses in t
 left column before choosing `strict`, and prefer `exclude` where a fallback matters more
 than the boundary.
 
+### Per-caller isolation (`scope_isolation`)
+
+By default a rule is matched by model name alone, so every caller shares one ladder.
+`scope_isolation` lets one caller run a different ladder for the same model.
+
+```yaml
+plugins:
+  configs:
+    staged-scheduler:
+      scope_isolation: true          # off by default; nothing below applies while false
+      rules:                         # global rules: the fallback for every caller
+        glm-5.3:
+          strategy: staged
+          stages:
+            - name: mixed
+              mode: weighted-round-robin
+              accounts: [workbuddy-a.json, qoder-cn.json, trae.json]
+      scopes:                        # per-caller rules, keyed by caller_scope digest
+        d66e70bffd410d852091e8987d47db72dadb15bd5ff3adf79be21afcd18228b2:
+          label: workbuddy key
+          rules:
+            glm-5.3:
+              strategy: staged
+              stages:
+                - name: wb-only
+                  mode: weighted-round-robin
+                  accounts: [workbuddy-a.json, workbuddy-b.json]
+```
+
+A scope key is the host's caller scope — the same digest `key-provider-access` and
+`key-model-access` key their policies by:
+
+```
+sha256("cli-proxy-api:caller-scope:v1\x00" + <API key>) -> hex
+```
+
+The plugin never sees or stores the API key itself, and a key that is not a 64-character
+hex digest is rejected at reconfigure rather than accepted and silently never matched.
+
+Resolution order for one request:
+
+| Situation | Rule used |
+| --- | --- |
+| isolation on, scope has a rule for this model | the scope's rule |
+| isolation on, scope has no rule for this model | the global rule |
+| isolation on, caller has no scope entry (or none published) | the global rule |
+| isolation off | the global rule, whatever `scopes` contains |
+
+That fallback is what makes partial isolation practical: a caller can take over the two
+models it cares about without restating every other ladder it shares.
+
+Three things follow, and they are the point of the feature:
+
+- **Rotation state is namespaced.** Cursors and session bindings are keyed by scope and
+  model, so two callers running different ladders over one model name keep independent
+  rotation positions and cannot inherit each other's account.
+- **A scoped `strict` ladder is still a whitelist.** When none of its accounts is
+  available, the pick is refused rather than handed back — otherwise the host's selector
+  would choose from the same pool and leak the caller onto an account its scope never
+  named. Use `unlisted: exclude` inside a scope only where a fallback matters more than
+  the boundary.
+- **Scopes are validated even while isolation is off**, so a typo in a staged
+  configuration surfaces at reconfigure time rather than at the moment the switch is
+  flipped in production.
+
 ### An invalid rule disables the whole plugin
 
 A rejected value is not scoped to the model it was written on. The host accepts the PATCH

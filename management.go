@@ -139,9 +139,9 @@ func renderPanel() string {
 // rather than dressed up as a default: this plugin deliberately has no default
 // strategy, and pretending otherwise would misstate what the host will do.
 func statusPayload() map[string]any {
-	// One snapshot serves both fields; taking two would let a concurrent
+	// One snapshot serves every field; taking several would let a concurrent
 	// reconfigure make "configured" disagree with the rules it accompanies.
-	rules, session := activeScheduler.snapshotWithSession()
+	rules, session, scopes, isolation := activeScheduler.snapshotWithSession()
 	payload := map[string]any{
 		"plugin_id":  pluginID,
 		"name":       pluginMetadataName,
@@ -153,6 +153,11 @@ func statusPayload() map[string]any {
 		// whether stickiness is actually on for the models this plugin handles.
 		"session_affinity":     session.Enabled,
 		"session_affinity_ttl": session.TTL,
+		// Scope tables are always reported, even while isolation is off, so an
+		// operator staging a configuration can see what the switch would activate.
+		// scope_isolation says whether they currently affect routing.
+		"scope_isolation": isolation,
+		"scopes":          scopes,
 	}
 	return payload
 }

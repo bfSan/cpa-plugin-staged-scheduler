@@ -38,6 +38,24 @@ const (
 	// used for cursor keys and panel display, so an empty name must not fail a
 	// configuration the operator otherwise got right.
 	defaultStageName = "stage"
+
+	// callerScopeMetadataKey is where the host publishes the irreversible
+	// namespace of the downstream credential that made the request. The host
+	// computes it once, after authentication, from the API key itself:
+	//
+	//	sha256("cli-proxy-api:caller-scope:v1\x00" + credential) -> hex
+	//
+	// It is deliberately the only identity this plugin reads. Parsing the
+	// Authorization header here would mean re-implementing the host's own
+	// derivation (including its query-parameter and malformed-header rules) and
+	// drifting from it silently, so an absent or empty scope is treated as
+	// "unidentified caller" rather than being recomputed.
+	callerScopeMetadataKey = "caller_scope"
+
+	// scopeKeySeparator joins a caller scope and a model into one cursor key.
+	// A caller scope is lowercase hex and a model ID never contains this byte,
+	// so the joined key cannot collide with a scope-less one.
+	scopeKeySeparator = "\x00"
 )
 
 type stageConfig struct {
@@ -81,12 +99,40 @@ type ruleConfig struct {
 	sharedFrom string `yaml:"-"`
 }
 
+// scopeConfig is one caller scope's private rule set.
+//
+// A scope is keyed by the host's caller_scope digest, never by the API key
+// itself, so this file never holds a credential. Its rules have exactly the same
+// shape as the global ones; the only difference is where they are looked up.
+type scopeConfig struct {
+	// Label is a free-form note for whoever edits the file. It never affects
+	// matching, and a scope without one is perfectly valid.
+	Label string `yaml:"label,omitempty"`
+	// Rules are this scope's own rules. A model listed here overrides the global
+	// rule of the same name for this caller only; a model absent here falls back
+	// to the global rule, which is what makes "isolate only the models that need
+	// it" expressible without copying every other ladder.
+	Rules map[string]ruleConfig `yaml:"rules"`
+}
+
 // pluginConfig mirrors the shape CPA uses for its own routing switches: a plain
 // bool to turn the feature on, a duration string for the binding lifetime, and a
 // pointer bool for the sub-behaviour so "unset" stays distinguishable from an
 // explicit false.
 type pluginConfig struct {
 	Rules map[string]ruleConfig `yaml:"rules"`
+
+	// ScopeIsolation turns per-caller rule sets on. Off by default: with it off
+	// the plugin behaves exactly as it did before scopes existed, whatever the
+	// `scopes` section contains, so an operator can stage a configuration and
+	// switch it on only once it has been reviewed.
+	ScopeIsolation bool `yaml:"scope_isolation"`
+
+	// Scopes holds per-caller rule sets, keyed by caller scope digest. It is
+	// parsed and validated even when ScopeIsolation is off, so a typo in a
+	// prepared configuration surfaces at reconfigure time rather than at the
+	// moment the switch is flipped.
+	Scopes map[string]scopeConfig `yaml:"scopes"`
 
 	// SessionAffinity pins a session to one account across the whole ladder.
 	// Off by default: the host's own session-affinity does not run once this
@@ -160,71 +206,32 @@ func (p *schedulerPlugin) Reconfigure(raw []byte) error {
 		return err
 	}
 
-	config := pluginConfig{Rules: make(map[string]ruleConfig, len(decoded.Rules))}
-	for model, rule := range decoded.Rules {
-		normalizedModel := strings.TrimSpace(model)
-		if normalizedModel == "" {
-			return fmt.Errorf("model rule ID is required")
-		}
-		if _, duplicate := config.Rules[normalizedModel]; duplicate {
-			return fmt.Errorf("duplicate model rule %q", normalizedModel)
-		}
-
-		rule.Strategy = strings.ToLower(strings.TrimSpace(rule.Strategy))
-		switch rule.Strategy {
-		case strategyFillFirst, strategyRoundRobin, strategyProviderWeightedRoundRobin:
-		case strategyStaged:
-			normalizedStages, errStages := normalizeStages(normalizedModel, rule.Stages)
-			if errStages != nil {
-				return errStages
-			}
-			rule.Stages = normalizedStages
-		default:
-			return fmt.Errorf("model %q has unsupported strategy %q", normalizedModel, rule.Strategy)
-		}
-
-		rule.Unlisted = strings.ToLower(strings.TrimSpace(rule.Unlisted))
-		switch rule.Unlisted {
-		case "", unlistedStrict:
-			rule.Unlisted = unlistedStrict
-		case unlistedExclude:
-		default:
-			return fmt.Errorf("model %q has unsupported unlisted mode %q", normalizedModel, rule.Unlisted)
-		}
-
-		rule.ProviderGroupBy = strings.ToLower(strings.TrimSpace(rule.ProviderGroupBy))
-		switch rule.ProviderGroupBy {
-		case "", providerGroupByProvider:
-			rule.ProviderGroupBy = providerGroupByProvider
-		case providerGroupByBaseURL:
-		default:
-			return fmt.Errorf("model %q has unsupported provider group %q", normalizedModel, rule.ProviderGroupBy)
-		}
-
-		normalizedWeights := make(map[string]int64, len(rule.ProviderWeights))
-		for provider, weight := range rule.ProviderWeights {
-			normalizedProvider := normalizeGroupKey(rule.ProviderGroupBy, provider)
-			if normalizedProvider == "" {
-				return fmt.Errorf("model %q has an empty provider weight key", normalizedModel)
-			}
-			if weight < 0 {
-				return fmt.Errorf("model %q provider %q has negative weight", normalizedModel, normalizedProvider)
-			}
-			if weight > maxProviderWeight {
-				return fmt.Errorf("model %q provider %q weight exceeds %d", normalizedModel, normalizedProvider, maxProviderWeight)
-			}
-			if _, duplicate := normalizedWeights[normalizedProvider]; duplicate {
-				return fmt.Errorf("model %q has duplicate provider weight %q", normalizedModel, normalizedProvider)
-			}
-			normalizedWeights[normalizedProvider] = weight
-		}
-		rule.ProviderWeights = normalizedWeights
-		config.Rules[normalizedModel] = rule
-	}
-
-	if err := expandSharedModels(config.Rules); err != nil {
+	rules, err := normalizeRuleSet("model", decoded.Rules)
+	if err != nil {
 		return err
 	}
+	config := pluginConfig{Rules: rules, ScopeIsolation: decoded.ScopeIsolation}
+
+	// Scopes are validated even while isolation is off, so a prepared
+	// configuration fails loudly here rather than at the moment the switch is
+	// flipped in production.
+	scopes := make(map[string]scopeConfig, len(decoded.Scopes))
+	for rawScope, scope := range decoded.Scopes {
+		normalizedScope := normalizeCallerScope(rawScope)
+		if normalizedScope == "" {
+			return fmt.Errorf("scope key is required and must be a caller_scope digest")
+		}
+		if _, duplicate := scopes[normalizedScope]; duplicate {
+			return fmt.Errorf("duplicate scope %q", normalizedScope)
+		}
+		scopeRules, errScope := normalizeRuleSet("scope "+normalizedScope+" model", scope.Rules)
+		if errScope != nil {
+			return errScope
+		}
+		scope.Rules = scopeRules
+		scopes[normalizedScope] = scope
+	}
+	config.Scopes = scopes
 
 	policy, errPolicy := normalizeSessionPolicy(decoded)
 	if errPolicy != nil {
@@ -241,6 +248,102 @@ func (p *schedulerPlugin) Reconfigure(raw []byte) error {
 	p.sessionBindings = make(map[string]sessionBinding)
 	p.mu.Unlock()
 	return nil
+}
+
+// normalizeRuleSet validates and canonicalizes one rule table, and expands each
+// rule's `models:` list into real entries.
+//
+// The scope label is only used to make error messages point at the rule table
+// that actually contains the mistake: a global table and a scope table can both
+// declare a bad stage, and "model %q ..." alone would not say which.
+func normalizeRuleSet(kind string, raw map[string]ruleConfig) (map[string]ruleConfig, error) {
+	rules := make(map[string]ruleConfig, len(raw))
+	for model, rule := range raw {
+		normalizedModel := strings.TrimSpace(model)
+		if normalizedModel == "" {
+			return nil, fmt.Errorf("%s rule ID is required", kind)
+		}
+		if _, duplicate := rules[normalizedModel]; duplicate {
+			return nil, fmt.Errorf("duplicate %s rule %q", kind, normalizedModel)
+		}
+
+		rule.Strategy = strings.ToLower(strings.TrimSpace(rule.Strategy))
+		switch rule.Strategy {
+		case strategyFillFirst, strategyRoundRobin, strategyProviderWeightedRoundRobin:
+		case strategyStaged:
+			normalizedStages, errStages := normalizeStages(normalizedModel, rule.Stages)
+			if errStages != nil {
+				return nil, errStages
+			}
+			rule.Stages = normalizedStages
+		default:
+			return nil, fmt.Errorf("%s %q has unsupported strategy %q", kind, normalizedModel, rule.Strategy)
+		}
+
+		rule.Unlisted = strings.ToLower(strings.TrimSpace(rule.Unlisted))
+		switch rule.Unlisted {
+		case "", unlistedStrict:
+			rule.Unlisted = unlistedStrict
+		case unlistedExclude:
+		default:
+			return nil, fmt.Errorf("%s %q has unsupported unlisted mode %q", kind, normalizedModel, rule.Unlisted)
+		}
+
+		rule.ProviderGroupBy = strings.ToLower(strings.TrimSpace(rule.ProviderGroupBy))
+		switch rule.ProviderGroupBy {
+		case "", providerGroupByProvider:
+			rule.ProviderGroupBy = providerGroupByProvider
+		case providerGroupByBaseURL:
+		default:
+			return nil, fmt.Errorf("%s %q has unsupported provider group %q", kind, normalizedModel, rule.ProviderGroupBy)
+		}
+
+		normalizedWeights := make(map[string]int64, len(rule.ProviderWeights))
+		for provider, weight := range rule.ProviderWeights {
+			normalizedProvider := normalizeGroupKey(rule.ProviderGroupBy, provider)
+			if normalizedProvider == "" {
+				return nil, fmt.Errorf("%s %q has an empty provider weight key", kind, normalizedModel)
+			}
+			if weight < 0 {
+				return nil, fmt.Errorf("%s %q provider %q has negative weight", kind, normalizedModel, normalizedProvider)
+			}
+			if weight > maxProviderWeight {
+				return nil, fmt.Errorf("%s %q provider %q weight exceeds %d", kind, normalizedModel, normalizedProvider, maxProviderWeight)
+			}
+			if _, duplicate := normalizedWeights[normalizedProvider]; duplicate {
+				return nil, fmt.Errorf("%s %q has duplicate provider weight %q", kind, normalizedModel, normalizedProvider)
+			}
+			normalizedWeights[normalizedProvider] = weight
+		}
+		rule.ProviderWeights = normalizedWeights
+		rules[normalizedModel] = rule
+	}
+
+	if err := expandSharedModels(rules); err != nil {
+		return nil, err
+	}
+	return rules, nil
+}
+
+// normalizeCallerScope canonicalizes a scope key and rejects anything that is
+// not shaped like the digest the host publishes.
+//
+// A caller scope is a sha256 hex digest. Lowercasing is the only normalization
+// applied, so an operator who pastes an upper-case digest still matches; a key
+// that is not 64 hex characters is rejected outright rather than accepted and
+// silently never matched, because "my isolation does nothing" is the worst
+// possible failure mode for a feature whose entire job is to keep callers apart.
+func normalizeCallerScope(value string) string {
+	trimmed := strings.ToLower(strings.TrimSpace(value))
+	if len(trimmed) != 64 {
+		return ""
+	}
+	for _, r := range trimmed {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+			return ""
+		}
+	}
+	return trimmed
 }
 
 // expandSharedModels turns each rule's `models:` list into real rule entries that
@@ -428,14 +531,20 @@ func (p *schedulerPlugin) Pick(request pluginapi.SchedulerPickRequest) pluginapi
 	// session identity is available here (the body is not passed). Empty means
 	// the client sent no session header: the stage then rotates as before.
 	session := sessionKey(request.Options.Headers)
+	scope := p.effectiveScope(request.Options.Metadata)
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	rule, matched := p.config.Rules[model]
+	rule, matched := p.lookupRule(scope, model)
 	if !matched {
 		return pluginapi.SchedulerPickResponse{Handled: false}
 	}
+
+	// Cursors and session bindings are keyed by this, not by the bare model, so
+	// two callers running different ladders over the same model name keep
+	// independent rotation positions and cannot inherit each other's stickiness.
+	key := cursorKey(scope, model)
 
 	switch rule.Strategy {
 	case strategyFillFirst, strategyRoundRobin:
@@ -444,12 +553,70 @@ func (p *schedulerPlugin) Pick(request pluginapi.SchedulerPickRequest) pluginapi
 			Handled:         true,
 		}
 	case strategyProviderWeightedRoundRobin:
-		return p.pickProviderWeightedLocked(model, rule, request.Candidates)
+		return p.pickProviderWeightedLocked(key, rule, request.Candidates)
 	case strategyStaged:
-		return p.pickStagedLocked(model, rule, request.Candidates, session)
+		return p.pickStagedLocked(key, model, rule, request.Candidates, session, scope)
 	default:
 		return pluginapi.SchedulerPickResponse{Handled: false}
 	}
+}
+
+// effectiveScope returns the caller scope this request should be isolated by,
+// or "" when the request must use the global rules.
+//
+// Three things have to be true before a scope applies, and each one is a
+// deliberate decision rather than a shortcut:
+//
+//   - isolation is switched on. With it off, a scope is never consulted, so
+//     staging a configuration cannot change live routing;
+//   - the host published a caller scope. An unauthenticated or unidentified
+//     caller has none, and inventing one would mean guessing an identity;
+//   - that scope actually has a rule table. A caller with no entry of its own
+//     is simply a caller using the global rules, which is how a key is added
+//     without having to write a rule for every model it may call.
+func (p *schedulerPlugin) effectiveScope(metadata map[string]any) string {
+	if !p.config.ScopeIsolation || len(p.config.Scopes) == 0 {
+		return ""
+	}
+	raw, _ := metadata[callerScopeMetadataKey].(string)
+	scope := normalizeCallerScope(raw)
+	if scope == "" {
+		return ""
+	}
+	if _, exists := p.config.Scopes[scope]; !exists {
+		return ""
+	}
+	return scope
+}
+
+// lookupRule resolves the rule for one caller and model.
+//
+// A scope rule wins over the global rule of the same name, and a model the scope
+// does not mention falls back to the global rule. That fallback is what makes
+// partial isolation expressible: a caller can take over the two models it cares
+// about without having to restate every other ladder it happens to share.
+//
+// The caller must hold p.mu: this reads p.config.
+func (p *schedulerPlugin) lookupRule(scope, model string) (ruleConfig, bool) {
+	if scope != "" {
+		if rule, exists := p.config.Scopes[scope].Rules[model]; exists {
+			return rule, true
+		}
+	}
+	rule, exists := p.config.Rules[model]
+	return rule, exists
+}
+
+// cursorKey namespaces a model's rotation state by caller scope.
+//
+// An empty scope yields the bare model, which is exactly the key the plugin used
+// before scopes existed -- so switching isolation off, or running a caller with
+// no scope of its own, keeps the same cursor state as before.
+func cursorKey(scope, model string) string {
+	if scope == "" {
+		return model
+	}
+	return scope + scopeKeySeparator + model
 }
 
 // pickStagedLocked walks the ladder and takes the first stage that still has a
@@ -497,11 +664,23 @@ func stagedExhausted(model string, rule ruleConfig) pluginapi.SchedulerPickRespo
 	return pluginapi.SchedulerPickResponse{Handled: false}
 }
 
+// pickStagedLocked walks the ladder and takes the first stage that still has a
+// usable account. The host has already removed cooling, disabled and
+// quota-exhausted credentials from Candidates, so "this account is spent" and
+// "advance to the next stage" are the same event: no quota API is needed here.
+//
+// key namespaces cursor state and session bindings (see cursorKey); model is the
+// client-visible name, used only for the rejection message so an operator can
+// tell which model refused. They differ whenever a caller scope is in play, and
+// collapsing them would either share rotation state across isolated callers or
+// print a digest in the error.
 func (p *schedulerPlugin) pickStagedLocked(
+	key string,
 	model string,
 	rule ruleConfig,
 	candidates []pluginapi.SchedulerAuthCandidate,
 	session string,
+	scope string,
 ) pluginapi.SchedulerPickResponse {
 	available := make(map[string]pluginapi.SchedulerAuthCandidate, len(candidates))
 	for _, candidate := range candidates {
@@ -523,7 +702,7 @@ func (p *schedulerPlugin) pickStagedLocked(
 	// account by a different stage. See session_affinity.go for why per-stage
 	// binding was not enough.
 	if p.session.enabled {
-		if bound := p.boundAuth(session, model, candidates, ladderAccounts(rule), p.session.ttl); bound != "" {
+		if bound := p.boundAuth(session, model, candidates, ladderAccounts(rule), p.session.ttl, scope); bound != "" {
 			return pluginapi.SchedulerPickResponse{AuthID: bound, Handled: true}
 		}
 	}
@@ -534,12 +713,12 @@ func (p *schedulerPlugin) pickStagedLocked(
 		if len(pool) == 0 {
 			continue
 		}
-		selected := p.selectFromStage(model, stage, pool)
+		selected := p.selectFromStage(key, stage, pool)
 		if selected == "" {
 			continue
 		}
 		if p.session.enabled {
-			p.bindSession(session, model, stage.Name, selected, p.session.ttl)
+			p.bindSession(session, model, stage.Name, selected, p.session.ttl, scope)
 		}
 		return pluginapi.SchedulerPickResponse{AuthID: selected, Handled: true}
 	}
@@ -582,7 +761,7 @@ func stagePool(
 // selectFromStage picks within one stage. "first" always takes the head of the
 // pool, which is what burns an account until the host withdraws it.
 func (p *schedulerPlugin) selectFromStage(
-	model string,
+	key string,
 	stage stageConfig,
 	pool []pluginapi.SchedulerAuthCandidate,
 ) string {
@@ -590,12 +769,12 @@ func (p *schedulerPlugin) selectFromStage(
 		return pool[0].ID
 	}
 
-	// Cursors are keyed per model and stage so two models sharing an account
+	// Cursors are keyed per rule key and stage so two models sharing an account
 	// pool do not perturb each other's rotation.
-	cursors := p.credentialCursors[model]
+	cursors := p.credentialCursors[key]
 	if cursors == nil {
 		cursors = make(map[string]int)
-		p.credentialCursors[model] = cursors
+		p.credentialCursors[key] = cursors
 	}
 	if len(stage.Weights) == 0 {
 		cursor := cursors[stage.Name]
@@ -605,10 +784,10 @@ func (p *schedulerPlugin) selectFromStage(
 	}
 
 	weightPrefix := stage.Name + "/"
-	current := p.groupCurrent[model]
+	current := p.groupCurrent[key]
 	if current == nil {
 		current = make(map[string]int64)
-		p.groupCurrent[model] = current
+		p.groupCurrent[key] = current
 	}
 	active := make(map[string]bool, len(pool))
 	var totalWeight int64
@@ -654,8 +833,10 @@ func stageWeight(weights map[string]int64, id string) int64 {
 	return 1
 }
 
+// key namespaces cursor state (see cursorKey); this strategy never reports a
+// model name, so it needs no separate display name.
 func (p *schedulerPlugin) pickProviderWeightedLocked(
-	model string,
+	key string,
 	rule ruleConfig,
 	candidates []pluginapi.SchedulerAuthCandidate,
 ) pluginapi.SchedulerPickResponse {
@@ -702,10 +883,10 @@ func (p *schedulerPlugin) pickProviderWeightedLocked(
 		})
 	}
 
-	current := p.groupCurrent[model]
+	current := p.groupCurrent[key]
 	if current == nil {
 		current = make(map[string]int64)
-		p.groupCurrent[model] = current
+		p.groupCurrent[key] = current
 	}
 	for group := range current {
 		if _, active := byGroup[group]; !active {
@@ -727,10 +908,10 @@ func (p *schedulerPlugin) pickProviderWeightedLocked(
 	}
 	current[selectedGroup] -= totalWeight
 
-	groupCursors := p.credentialCursors[model]
+	groupCursors := p.credentialCursors[key]
 	if groupCursors == nil {
 		groupCursors = make(map[string]int)
-		p.credentialCursors[model] = groupCursors
+		p.credentialCursors[key] = groupCursors
 	}
 	groupCandidates := byGroup[selectedGroup]
 	cursor := groupCursors[selectedGroup] % len(groupCandidates)
@@ -826,15 +1007,47 @@ type sessionSnapshot struct {
 	TTL     string
 }
 
-// snapshotWithSession returns the rules and the session switches from a single
-// lock acquisition, so the two cannot disagree in one response.
-func (p *schedulerPlugin) snapshotWithSession() ([]ruleSnapshot, sessionSnapshot) {
+// scopeSnapshot is the read-only view of one caller scope's rule set. The panel
+// renders it the same way it renders global rules, so a scope is just another
+// row group rather than a separate concept.
+type scopeSnapshot struct {
+	// Scope is the caller_scope digest this table is keyed by. It is a digest,
+	// never a credential, so reporting it is safe.
+	Scope string         `json:"scope"`
+	Label string         `json:"label,omitempty"`
+	Rules []ruleSnapshot `json:"rules"`
+}
+
+// scopeSnapshotsLocked mirrors snapshotsLocked for every scope, sorted by scope
+// digest so the panel has a stable order.
+//
+// The caller must hold p.mu.
+func (p *schedulerPlugin) scopeSnapshotsLocked() []scopeSnapshot {
+	if len(p.config.Scopes) == 0 {
+		return nil
+	}
+	out := make([]scopeSnapshot, 0, len(p.config.Scopes))
+	for scope, cfg := range p.config.Scopes {
+		out = append(out, scopeSnapshot{
+			Scope: scope,
+			Label: cfg.Label,
+			Rules: ruleSnapshotsFrom(cfg.Rules),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Scope < out[j].Scope })
+	return out
+}
+
+// snapshotWithSession returns the rules, the session switches and the scope
+// tables from a single lock acquisition, so they cannot disagree in one
+// response.
+func (p *schedulerPlugin) snapshotWithSession() ([]ruleSnapshot, sessionSnapshot, []scopeSnapshot, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.snapshotsLocked(), sessionSnapshot{
 		Enabled: p.session.enabled,
 		TTL:     p.session.ttl.String(),
-	}
+	}, p.scopeSnapshotsLocked(), p.config.ScopeIsolation
 }
 
 func (p *schedulerPlugin) snapshots() []ruleSnapshot {
@@ -844,10 +1057,16 @@ func (p *schedulerPlugin) snapshots() []ruleSnapshot {
 }
 
 func (p *schedulerPlugin) snapshotsLocked() []ruleSnapshot {
+	return ruleSnapshotsFrom(p.config.Rules)
+}
+
+// ruleSnapshotsFrom renders one rule table. Global and scope tables go through
+// the same function so a scope row can never drift from a global row in shape.
+func ruleSnapshotsFrom(rules map[string]ruleConfig) []ruleSnapshot {
 	// Group the expanded aliases by the rule they came from first, so each row
 	// can carry its complete set without a second pass over the rules.
 	shared := make(map[string][]string)
-	for model, rule := range p.config.Rules {
+	for model, rule := range rules {
 		if rule.sharedFrom != "" {
 			shared[rule.sharedFrom] = append(shared[rule.sharedFrom], model)
 		}
@@ -856,8 +1075,8 @@ func (p *schedulerPlugin) snapshotsLocked() []ruleSnapshot {
 		sort.Strings(shared[owner])
 	}
 
-	out := make([]ruleSnapshot, 0, len(p.config.Rules))
-	for model, rule := range p.config.Rules {
+	out := make([]ruleSnapshot, 0, len(rules))
+	for model, rule := range rules {
 		if rule.sharedFrom != "" {
 			continue
 		}

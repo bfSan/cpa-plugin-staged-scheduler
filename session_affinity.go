@@ -43,6 +43,12 @@ const maxSessionBindings = 4096
 type sessionBinding struct {
 	authID string
 	model  string
+	// scope is the caller scope this binding was made under, or "" for the
+	// global rules. It is part of the match for the same reason model is: two
+	// callers running different ladders over one model name must not inherit
+	// each other's account, or isolation would be undone the moment session
+	// affinity is switched on.
+	scope string
 	// stage is where the account came from, kept for the diagnostic view only.
 	// It is deliberately not part of the lookup: a binding stays valid as long
 	// as the account is usable, even if the ladder would now reach it by a
@@ -109,23 +115,34 @@ func headerValue(headers http.Header, name string) string {
 // boundAuth returns the account this session is already using for this model, if
 // it is still usable.
 //
-// "Usable" means two things, and both matter:
+// "Usable" means three things, and all of them matter:
 //
 //   - the host is still offering it (present in candidates), so a cooled-down or
 //     disabled account does not keep receiving traffic;
 //   - the rule still lists it in one of its stages. Candidates come from the host
 //     and may contain accounts the ladder never names; honouring a binding to one
 //     of those would quietly break strict mode, which promises that only the
-//     listed accounts are ever used.
+//     listed accounts are ever used;
+//   - it was bound under the same caller scope. Two callers sharing a session
+//     identity and a model name but running different ladders must not inherit
+//     each other's account, or a scoped rule would leak across the isolation it
+//     exists to enforce.
 //
 // Returning "" means "no usable binding", and the caller walks the ladder as
 // usual. The binding is not deleted here: a later request may find the account
 // usable again, and in the meantime the caller overwrites it.
-func (p *schedulerPlugin) boundAuth(key, model string, candidates []pluginapi.SchedulerAuthCandidate, ladderAccounts map[string]bool, ttl time.Duration) string {
+//
+// The table is keyed by session identity alone, so the scope has to be folded
+// into the lookup key. Comparing binding.scope instead would be safe but
+// lossy: two callers sharing a session identity would keep evicting each
+// other's entry and lose stickiness on every alternation. Namespacing the key
+// lets both bindings coexist, which is what isolation plus stickiness requires.
+func (p *schedulerPlugin) boundAuth(key, model string, candidates []pluginapi.SchedulerAuthCandidate, ladderAccounts map[string]bool, ttl time.Duration, scope string) string {
 	if key == "" {
 		return ""
 	}
-	binding, ok := p.sessionBindings[key]
+	tableKey := sessionBindingKey(key, scope)
+	binding, ok := p.sessionBindings[tableKey]
 	if !ok {
 		return ""
 	}
@@ -133,7 +150,7 @@ func (p *schedulerPlugin) boundAuth(key, model string, candidates []pluginapi.Sc
 		return ""
 	}
 	if time.Since(binding.touched) > ttl {
-		delete(p.sessionBindings, key)
+		delete(p.sessionBindings, tableKey)
 		return ""
 	}
 	if !ladderAccounts[binding.authID] {
@@ -142,21 +159,31 @@ func (p *schedulerPlugin) boundAuth(key, model string, candidates []pluginapi.Sc
 	for _, candidate := range candidates {
 		if candidate.ID == binding.authID {
 			binding.touched = time.Now()
-			p.sessionBindings[key] = binding
+			p.sessionBindings[tableKey] = binding
 			return binding.authID
 		}
 	}
 	return ""
 }
 
+// sessionBindingKey namespaces a session binding by caller scope. An empty
+// scope yields the bare session key, which is exactly what the plugin used
+// before scopes existed.
+func sessionBindingKey(key, scope string) string {
+	if scope == "" {
+		return key
+	}
+	return scope + scopeKeySeparator + key
+}
+
 // bindSession records the account chosen for this session, and drops expired or
 // excess entries while it is here so the table cannot grow without bound.
-func (p *schedulerPlugin) bindSession(key, model, stage, authID string, ttl time.Duration) {
+func (p *schedulerPlugin) bindSession(key, model, stage, authID string, ttl time.Duration, scope string) {
 	if key == "" || authID == "" {
 		return
 	}
 	now := time.Now()
-	p.sessionBindings[key] = sessionBinding{authID: authID, model: model, stage: stage, touched: now}
+	p.sessionBindings[sessionBindingKey(key, scope)] = sessionBinding{authID: authID, model: model, scope: scope, stage: stage, touched: now}
 	if len(p.sessionBindings) <= maxSessionBindings {
 		return
 	}
