@@ -476,7 +476,8 @@ const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({ "&": "&a
 /* ---- 状态 ---- */
 let accounts = [];            // CPA 凭据（含可用性）
 let accNames = new Map();     // 文件名 -> 可读名（邮箱优先），仅用于显示
-let modelCatalog = null;      // Map<凭据name, Set<上游模型id>>，仅用于判断“哪个账号能服务该模型”
+let modelCatalog = null;      // Map<凭据name, Set<上游模型id> | null>，null=目录读取失败（未知）
+let panelDroppedStageAccounts = [];  // 渲染期收集：目录确认不含模型而被取消勾选的账号名
 let downstream = [];          // [{id, channel, upstream}] 下游最终可见的模型
 let aliasIndex = {};          // 下游模型 id -> [{channel, upstream}]（仅用于展示来源，按渠道取）
 let selectedModels = [];      // 模型选择器里勾选的模型 id（顺序即规则名优先序）
@@ -548,21 +549,80 @@ async function loadAccounts(){
   renderAccounts();
 }
 
+// 注册目录是"当前视图"，不是"账号的模型清单"：插件把冷却中的模型从
+// model.for_auth 响应里扣掉（让 CPA 路由绕开该 pair），宿主注册表又只在重新
+// 注册时刷新 —— 所以一个模型会"短暂地从目录消失但其实还在账号里"。把每个
+// auth 历史上注册过的模型记在 localStorage：当前查不到但历史上见过的判为
+// cooling（保留选项与勾选，标注"冷却/暂缺"）；只有从没见过的才算真正的 no
+// （比如 workbuddy 的 deepseek 注册名是别名，裸名 deepseek-v4.1-flash 永远
+// 不会有 —— 那才该取消勾选）。
+const CATALOG_SEEN_KEY = "ss.catal…n.v1";
+let catalogSeen = null;
+function loadCatalogSeen(){
+  if (catalogSeen) return catalogSeen;
+  catalogSeen = new Map();
+  try {
+    const raw = JSON.parse(localStorage.getItem(CATALOG_SEEN_KEY) || "{}");
+    Object.keys(raw).forEach(k => catalogSeen.set(k, new Set(raw[k] || [])));
+  } catch (_) { catalogSeen = new Map(); }
+  return catalogSeen;
+}
+function catalogSeenMerge(authName, ids){
+  const m = loadCatalogSeen();
+  let set = m.get(authName);
+  if (!set) { set = new Set(); m.set(authName, set); }
+  ids.forEach(i => set.add(i));
+}
+function catalogSeenSave(liveNames){
+  const m = loadCatalogSeen();
+  const obj = {};
+  m.forEach((set, k) => { if (liveNames.has(k)) obj[k] = Array.from(set); });
+  try { localStorage.setItem(CATALOG_SEEN_KEY, JSON.stringify(obj)); } catch (_) {}
+}
+
 // 每个凭据的模型目录由 CPA 的 registry 提供，纯本地读取。
+//
+// 注意：读取失败不能伪装成“空目录”。空目录意味着宿主明确告诉我们“这个
+// auth 没有任何模型”，而网络错误、插件刷新窗口、模型快照尚未初始化都只是
+// unknown。如果把 unknown 写成空 Set，下面的 supportsModel 会把一个本来仍然
+// 可用的 auth 标成“不支持”，并从自动编排/候选预览里过滤掉。
 async function loadModelCatalog(){
   if (modelCatalog) return;
   const map = new Map();
   await Promise.all(accounts.map(async a => {
     try {
       const d = await call(MODELS_PATH + "?name=" + encodeURIComponent(a.name));
-      const ids = ((d && d.models) || []).map(m => m.id).filter(Boolean);
+      const ids = ((d && d.models) || []).map(m => m.id).filter(Boolean).map(normModel);
       // 统一小写存放，与宿主的 EqualFold 语义对齐；比对时也走 normModel。
-      map.set(a.name, new Set(ids.map(normModel)));
+      map.set(a.name, new Set(ids));
+      catalogSeenMerge(a.name, ids);
     } catch (_) {
-      map.set(a.name, new Set());
+      // null 是“目录未知”的哨兵，不是“目录为空”。面板必须 fail-open，
+      // 否则一次瞬时管理 API 失败就会让 auth 从规则编辑器里消失。
+      map.set(a.name, null);
     }
   }));
+  catalogSeenSave(new Set(accounts.map(a => a.name)));
   modelCatalog = map;
+}
+
+// 返回某个 auth 对模型的目录判定：yes / cooling / no / unknown。
+// unknown（读取失败）与 cooling（曾注册过、当前暂缺）都不能取消勾选；
+// 只有 no（目录确认没有且从未见过）才是明确不支持。
+function modelSupportState(a, model){
+  if (!model || !modelCatalog) return "unknown";
+  const set = modelCatalog.get(a.name);
+  if (!(set instanceof Set)) return "unknown";
+  const key = normModel(model);
+  if (set.has(key)) return "yes";
+  const seen = loadCatalogSeen().get(a.name);
+  if (!seen || !seen.size) {
+    // 该 auth 还没有任何历史（面板升级后的第一次加载）：分不清“真没有这个
+    // 模型”和“恰好正在冷却”，保守按 unknown 处理，保留选项与勾选，等有
+    // 历史的下一次加载再判。
+    return "unknown";
+  }
+  return seen.has(key) ? "cooling" : "no";
 }
 
 // 凭据目录里的名字就是客户端可见名 —— 别名已经在服务端套好了。
@@ -587,10 +647,42 @@ function normModel(id){
 }
 
 function supportsModel(a, model){
-  if (!model || !modelCatalog) return true;
-  const set = modelCatalog.get(a.name);
-  if (!set) return true;
-  return set.has(normModel(model));
+  // Unknown is deliberately fail-open: only an explicit directory miss is a
+  // negative answer. This keeps a transient registry failure from removing an
+  // auth that is still present and usable for other (including free) models.
+  return modelSupportState(a, model) !== "no";
+}
+
+function modelSupportChip(a, model){
+  const state = modelSupportState(a, model);
+  if (state === "yes") return '<span class="chip hit">支持</span>';
+  if (state === "cooling") return '<span class="chip" title="该模型此前在此账号注册过，当前注册目录暂缺：通常是模型冷却或重注册滞后。账号会保留在选项与阶梯里，不会消失。">冷却/暂缺</span>';
+  if (state === "no") return aliasHintChip(a, model) || '<span class="chip err">不支持</span>';
+  return '<span class="chip">目录未知</span>';
+}
+
+// 别名反查只用于提示，不用于支持判定：宿主按注册名精确匹配，规则模型
+// deepseek-v4.1-flash 在 workbuddy 渠道注册成别名
+// workbuddy-deepseek-v4.1-flash 时，该账号确实进不了这条规则的候选。
+// 但干巴巴一句「不支持」会让人以为账号没有这个模型；把渠道自己的叫法显示
+// 出来，操作者才能判断该把规则建在哪个名字上。
+function channelAliasFor(model, provider){
+  if (!model || !provider) return "";
+  const key = normModel(model);
+  for (const alias of Object.keys(aliasIndex)) {
+    for (const rec of (aliasIndex[alias] || [])) {
+      if (rec.channel === provider && normModel(rec.upstream) === key) return alias;
+    }
+  }
+  return "";
+}
+
+function aliasHintChip(a, model){
+  const alias = channelAliasFor(model, a.provider);
+  if (!alias) return null;
+  const set = modelCatalog && modelCatalog.get(a.name);
+  if (!(set instanceof Set) || !set.has(normModel(alias))) return null;
+  return `<span class="chip" title="该模型在 ${esc(a.provider)} 渠道以别名 ${esc(alias)} 注册；宿主按名字精确匹配，请求 ${esc(model)} 时这个账号不会进候选。要让这个账号服务它，请把规则建在 ${esc(alias)} 上。">本渠道叫 ${esc(alias)}</span>`;
 }
 
 function fillProviders(){
@@ -624,7 +716,7 @@ function renderAccounts(){
     box.innerHTML = '<li class="empty">没有匹配的账号</li>';
   } else {
     box.innerHTML = rows.map(a => {
-      const support = (editing && modelCatalog) ? (supportsModel(a, editing) ? '<span class="chip hit">支持</span>' : '<span class="chip err">不支持</span>') : "";
+      const support = (editing && modelCatalog) ? modelSupportChip(a, editing) : "";
       const statusChip = a.disabled ? '<span class="chip">disabled</span>'
         : a.unavailable ? '<span class="chip err">unavailable</span>'
         : a.status === "error" ? '<span class="chip err">error</span>'
@@ -1140,7 +1232,14 @@ function renderEditor(){
     return;
   }
 
+  panelDroppedStageAccounts = [];
   card.insertAdjacentHTML("beforeend", rule.stages.map((stage, i) => stageCard(stage, i, rule.stages.length)).join(""));
+  if (panelDroppedStageAccounts.length) {
+    const gone = Array.from(new Set(panelDroppedStageAccounts));
+    panelDroppedStageAccounts = [];
+    markDirty();
+    toast("err", "目录确认不含「" + editing + "」，已取消勾选：" + gone.map(n => accLabel(n)).join("、") + "（宿主不会把这些账号放进该模型的候选，保存后生效）");
+  }
   bindStageEvents(rule);
   $("editorNote").innerHTML = avail.length
     ? `可服务 <code>${esc(model)}</code> 的账号 ${avail.length} 个：${esc(avail.map(a => accLabel(a.name)).join("、"))}`
@@ -1198,11 +1297,70 @@ function bindAliasBar(rule){
   });
 }
 
+// 阶段可选账号 = 目录确认支持 + 冷却/暂缺 + 目录未知 的账号。
+//
+// 三类“当前看不到”都必须保留：
+//   · 读取失败只是“暂时不知道”，一次瞬时故障就让 auth 从规则里消失是最初报的 bug。
+//   · 冷却/暂缺 = 模型此前在该账号注册过、当前注册目录里没有（插件冷却过滤或
+//     宿主重注册滞后）。它属于“模型列表有但此刻不可用”，按用户定版：不可用/
+//     耗尽不能消失。
+// 只有“目录确认没有、且从未在该账号出现过”（no）才从选项剔除，并在渲染时
+// 取消勾选（toast 告知，保存才落盘）—— 典型如 workbuddy 的 deepseek 注册名是
+// 别名，裸名规则里留着它只会让阶梯空转。auth 文件整个从 CPA 消失的账号保留为
+// 幽灵行：那是另一种故障（文件被移走/改名中），静默删配置比重复显示更糟。
+function stageAccountsFor(stage, model){
+  if (!modelCatalog) return { rows: [], dropped: [] };
+  const rows = [];
+  const seen = new Set();
+  const add = a => {
+    if (!a || !a.name || seen.has(a.name)) return;
+    seen.add(a.name);
+    rows.push(a);
+  };
+  availableFor(model).forEach(add);
+  const dropped = [];
+  (stage.accounts || []).forEach(name => {
+    if (seen.has(name)) return;
+    const found = accounts.find(a => a.name === name);
+    if (!found) {
+      add({
+        name,
+        label: "",
+        email: "",
+        provider: "",
+        status: "missing",
+        disabled: true,
+        unavailable: true,
+        missing: true
+      });
+      return;
+    }
+    dropped.push(found);
+  });
+  return { rows, dropped };
+}
+
+function stageAccountCatalogChip(a, model){
+  if (a.missing) return '<span class="chip err">auth 不存在</span>';
+  const state = modelSupportState(a, model);
+  if (state === "cooling") return '<span class="chip" title="模型此前在此账号注册过，当前注册目录暂缺：通常是冷却或重注册滞后，不影响它留在阶梯里。">冷却/暂缺</span>';
+  if (state === "unknown") return '<span class="chip">目录未知</span>';
+  return '';
+}
+
 function stageCard(stage, index, total){
-  const avail = availableFor(editing);
+  const { rows, dropped } = stageAccountsFor(stage, editing);
+  // 目录确认不含该模型的账号：从本阶段取消勾选（只改本地编辑态，保存才落盘），
+  // 汇总到 panelDroppedStageAccounts 让 renderEditor 统一提示一次。
+  if (dropped.length) {
+    const gone = new Set(dropped.map(d => d.name));
+    stage.accounts = (stage.accounts || []).filter(n => !gone.has(n));
+    if (stage.weights) dropped.forEach(d => { delete stage.weights[d.name]; });
+    panelDroppedStageAccounts = panelDroppedStageAccounts.concat(dropped.map(d => d.name));
+  }
   const named = new Set(stage.accounts || []);
-  // 列出该阶段可选账号：可用账号优先，已被其他阶段占用的仍显示但标记，
-  // 否则用户会以为自己写错了。
+  // 列出该阶段可选账号：确认支持 + 目录未知的账号；已被其他阶段占用的仍显示
+  // 但标记，否则用户会以为自己写错了。
   const usedElsewhere = new Set();
   (rules[editing].stages || []).forEach((s, i) => {
     if (i !== index) (s.accounts || []).forEach(a => usedElsewhere.add(a));
@@ -1221,18 +1379,20 @@ function stageCard(stage, index, total){
     </div>
     <div class="accs">
       ${!modelCatalog ? '<div class="empty">正在读取模型目录…</div>'
-        : (avail.length ? avail.map(a => {
+        : (rows.length ? rows.map(a => {
         const checked = named.has(a.name);
         const other = usedElsewhere.has(a.name);
+        const missing = !!a.missing;
         const w = stage.weights && stage.weights[a.name] != null ? stage.weights[a.name] : 1;
         return `<label title="${esc(a.name)}">
-          <input type="checkbox" data-stage-acc="${index}" data-acc="${esc(a.name)}" ${checked ? "checked" : ""} ${other ? "disabled" : ""}>
+          <input type="checkbox" data-stage-acc="${index}" data-acc="${esc(a.name)}" ${checked ? "checked" : ""} ${other || missing ? "disabled" : ""}>
           <span class="name">${esc(accLabel(a.name))}</span>
           <span class="ver">${esc(a.provider || "-")}</span>
+          ${stageAccountCatalogChip(a, editing)}
           ${other ? '<span class="chip">已在其他阶段</span>' : ""}
-          ${stage.mode === "weighted-round-robin" && checked ? `<span class="w">权重 <input type="number" min="0" max="1000000" step="1" data-stage-w="${index}" data-acc="${esc(a.name)}" value="${esc(w)}"></span>` : ""}
+          ${stage.mode === "weighted-round-robin" && checked && !missing ? `<span class="w">权重 <input type="number" min="0" max="1000000" step="1" data-stage-w="${index}" data-acc="${esc(a.name)}" value="${esc(w)}"></span>` : ""}
         </label>`;
-      }).join("") : '<div class="empty">没有账号的模型目录包含该模型</div>')}
+      }).join("") : '<div class="empty">没有可显示的账号</div>')}
     </div>
     ${index === 0 ? '<div class="stage-note">第一阶段的 <code>first</code> 会一直用同一个账号，直到 CPA 把它从候选里剔除（冷却/额度/禁用）。</div>' : ""}
     ${index === total - 1 ? '<div class="stage-note">最后一个阶段通常用 <code>weighted-round-robin</code> 做池内分摊。</div>' : ""}
