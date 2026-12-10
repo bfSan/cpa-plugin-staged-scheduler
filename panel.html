@@ -530,6 +530,11 @@ function markClean(configured){
 /* ---- 账号池 ---- */
 const usable = a => !a.disabled && !a.unavailable && a.status !== "error" && a.status !== "disabled";
 
+// accountsLoaded 记录 accounts 是否来自一次**成功**的读取。它是保存时自动剔除
+// 失效引用的唯一前提：读失败时 accounts 可能为空或残缺，而"我看不到凭证"绝不
+// 等于"凭证都不存在"。没有这个标志，一次管理 API 抖动就能清空所有规则的账号。
+let accountsLoaded = false;
+
 async function loadAccounts(){
   const data = await call(AUTH_FILES_PATH);
   const files = (data && data.files) || [];
@@ -547,6 +552,9 @@ async function loadAccounts(){
   accNames = buildAccNames();
   fillProviders();
   renderAccounts();
+  // 只有拿到非空列表才算就绪：空列表既可能是"真的没有凭证"，也可能是宿主在
+  // 重启窗口中还没注册完，两种情况下都不该自动删配置。
+  accountsLoaded = accounts.length > 0;
 }
 
 // 注册目录是"当前视图"，不是"账号的模型清单"：插件把冷却中的模型从
@@ -1548,7 +1556,89 @@ function rulePayload(rule){
   return entry;
 }
 
+// pruneMissingAccounts 从待保存的规则里剔除 auth 文件已不存在的账号。
+//
+// 为什么是"文件不存在"才删：阶梯里的账号引用一个已被删除的凭证时，那个阶段
+// 永远拿不到候选，strict 模式下整个模型硬拒绝（实测 gemini-4-argon 因此让 6 个
+// 模型全部 503）。留着这种引用没有任何收益，只会造出一个永远走不通的阶梯。
+//
+// 为什么 disabled / 冷却不能删：禁用是操作员的临时决定（重新登录、排查中），
+// 冷却是宿主对单次请求的短期隔离 —— 两者都会恢复。删掉它们等于把可恢复状态
+// 固化成配置缺失，所以这两类只提示、由人确认。
+//
+// 为什么 accountsLoaded 是硬前提：accounts 来自 /v0/management/auth-files，一次
+// 管理 API 失败或密钥过期会让它为空或残缺。如果那时照常剔除，就等于把"我暂时
+// 看不到凭证"当成"凭证都不存在"，一次网络抖动就能清空所有规则的账号。所以列表
+// 不可信时这里什么都不删。
+//
+// 为什么整条规则全空时要保留：插件拒绝空 stage（"lists no accounts"），而且
+// 拒绝发生在 reconfigure，会让**整个插件**注册失败、所有规则失效。把一条规则
+// 清空后写回去，代价是一个坏掉的阶梯加上全部规则失效 —— 比留着失效引用更糟。
+// 所以这种规则原样保留并提示，由操作员决定是删规则还是补账号。
+function pruneMissingAccounts(rules){
+  if (!accountsLoaded) return { pruned: [], skipped: true, kept: [] };
+  const live = new Set(accounts.map(a => a.name));
+  const pruned = [];
+  const kept = [];
+  Object.keys(rules).forEach(model => {
+    const rule = rules[model];
+    if (!rule || !Array.isArray(rule.stages)) return;
+
+    // 先算出这条规则会失去哪些账号，再决定能不能删。
+    const goneAll = new Set();
+    rule.stages.forEach(stage => {
+      (stage.accounts || []).forEach(n => { if (!live.has(n)) goneAll.add(n); });
+    });
+    if (!goneAll.size) return;
+
+    const remaining = rule.stages.reduce(
+      (sum, stage) => sum + (stage.accounts || []).filter(n => live.has(n)).length, 0);
+    if (remaining === 0) {
+      // 全部账号都已消失：保留原样，避免写回一个会被插件拒绝的空阶梯。
+      kept.push({ model, accounts: Array.from(goneAll) });
+      return;
+    }
+
+    rule.stages.forEach(stage => {
+      const before = stage.accounts || [];
+      const gone = before.filter(n => !live.has(n));
+      if (!gone.length) return;
+      stage.accounts = before.filter(n => live.has(n));
+      if (stage.weights) gone.forEach(n => { delete stage.weights[n]; });
+      gone.forEach(n => pruned.push({ model, stage: stage.name || "", account: n }));
+    });
+  });
+  return { pruned, skipped: false, kept };
+}
+
+// reviewAccountsForSave 找出保存时需要人工确认的账号：文件仍在、但当前不可用
+// （disabled / unavailable / error）。这些一律不自动删除，只列出来让操作员看见。
+function reviewAccountsForSave(rules){
+  if (!accountsLoaded) return [];
+  const byName = new Map(accounts.map(a => [a.name, a]));
+  const flagged = [];
+  const seen = new Set();
+  Object.keys(rules).forEach(model => {
+    const rule = rules[model];
+    if (!rule || !Array.isArray(rule.stages)) return;
+    rule.stages.forEach(stage => {
+      (stage.accounts || []).forEach(name => {
+        if (seen.has(name)) return;
+        const acc = byName.get(name);
+        if (!acc || usable(acc)) return;
+        seen.add(name);
+        flagged.push({ model, account: name, reason: acc.disabled ? "已禁用" : (acc.unavailable ? "不可用" : "状态异常") });
+      });
+    });
+  });
+  return flagged;
+}
+
 async function saveRules(){
+  // 保存前先剔除失效引用。必须先于 rulePayload 构造，因为后者读的是 rules 本身。
+  const { pruned, skipped, kept } = pruneMissingAccounts(rules);
+  const flagged = reviewAccountsForSave(rules);
+
   const payload = {};
   Object.keys(rules).sort().forEach(model => {
     const rule = rules[model] || {};
@@ -1566,7 +1656,30 @@ async function saveRules(){
   });
   savedRules = JSON.parse(JSON.stringify(rules));
   markClean(Object.keys(payload).length > 0);
-  toast("ok", "已保存 " + Object.keys(payload).length + " 条规则");
+
+  // 剔除是保存的副作用，必须说清楚删了什么，否则配置会静默变化。
+  const notes = ["已保存 " + Object.keys(payload).length + " 条规则"];
+  if (pruned.length) {
+    notes.push("已移除 " + pruned.length + " 个不存在的 auth 引用: "
+      + Array.from(new Set(pruned.map(p => p.account))).join(", "));
+  }
+  if (skipped) notes.push("凭证列表未就绪，未做任何自动移除");
+  toast("ok", notes.join(" · "));
+  if (pruned.length) {
+    console.info("[staged-scheduler] 已移除失效 auth 引用:", pruned);
+  }
+  if (kept.length) {
+    // 整条规则的账号都消失了：没有自动删，否则会写回一个被插件拒绝的空阶梯。
+    toast("err", "有 " + kept.length + " 条规则的账号全部不存在，已原样保留需人工处理: "
+      + kept.map(k => k.model).join(", "));
+    console.info("[staged-scheduler] 账号全部缺失、已保留的规则:", kept);
+  }
+  if (flagged.length) {
+    // 只提示、不删除：是否清理不可用账号由操作员决定。
+    toast("err", "有 " + flagged.length + " 个账号当前不可用（已保留，需人工确认）: "
+      + flagged.map(f => f.account + "(" + f.reason + ")").join(", "));
+    console.info("[staged-scheduler] 需人工确认的账号:", flagged);
+  }
   loadStatus().catch(() => {});
 }
 
